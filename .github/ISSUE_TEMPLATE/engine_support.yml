@@ -1,0 +1,26 @@
+name: Engine or version support
+description: Ask for an engine or version to be supported
+labels: [engine]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Before opening this: support is decided by measurement, not by
+        plausibility. The question is always whether that engine's planner
+        will use injected statistics on a table with no rows, which for
+        MySQL's indexed ranges it will not. Read `bench/RESULTS.md` first.
+  - type: input
+    id: engine
+    attributes:
+      label: Engine and version
+    validations: { required: true }
+  - type: textarea
+    id: mechanism
+    attributes:
+      label: How does this engine store planner statistics, and can they be written?
+      description: Name the catalog tables or functions involved.
+    validations: { required: true }
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Any evidence that its planner honours written statistics on an empty table

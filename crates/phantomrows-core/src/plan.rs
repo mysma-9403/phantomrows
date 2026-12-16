@@ -1,0 +1,262 @@
+//! The plan model every engine is translated into.
+//!
+//! PostgreSQL emits a nested `Plans` array, MySQL nests dictionaries under
+//! `nested_loop` / `grouping_operation`, and MariaDB adds its own wrapper.
+//! Each engine crate flattens its own dialect into [`PlanNode`] so that
+//! everything downstream - shape comparison, rules, reports - is written once.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanNode {
+    /// `Seq Scan`, `Index Scan`, `Hash Join` for PostgreSQL; the access type
+    /// (`ALL`, `ref`, `range`, `const`) for the MySQL family.
+    pub operator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_rows: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_cost: Option<f64>,
+    /// True when the node reads a whole relation without an index.
+    #[serde(default)]
+    pub full_scan: bool,
+    /// Something the engine said instead of a plan, such as MySQL's
+    /// "Impossible WHERE noticed after reading const tables".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<PlanNode>,
+}
+
+impl PlanNode {
+    pub fn new(operator: impl Into<String>) -> Self {
+        Self {
+            operator: operator.into(),
+            relation: None,
+            index: None,
+            join_type: None,
+            strategy: None,
+            direction: None,
+            est_rows: None,
+            est_cost: None,
+            full_scan: false,
+            note: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// Depth-first walk, parents before children.
+    pub fn walk(&self) -> impl Iterator<Item = &PlanNode> {
+        let mut stack = vec![self];
+        std::iter::from_fn(move || {
+            let node = stack.pop()?;
+            stack.extend(node.children.iter().rev());
+            Some(node)
+        })
+    }
+
+    pub fn indexes_used(&self) -> BTreeSet<(String, String)> {
+        self.walk()
+            .filter_map(|n| match (&n.relation, &n.index) {
+                (Some(r), Some(i)) => Some((r.clone(), i.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn relations(&self) -> BTreeSet<String> {
+        self.walk().filter_map(|n| n.relation.clone()).collect()
+    }
+
+    pub fn full_scans(&self) -> Vec<&PlanNode> {
+        self.walk().filter(|n| n.full_scan).collect()
+    }
+
+    /// Highest cost anywhere in the tree. PostgreSQL puts the total at the
+    /// root; the MySQL family attaches per-table costs, so take the maximum
+    /// rather than trusting a single position.
+    pub fn max_cost(&self) -> Option<f64> {
+        self.walk()
+            .filter_map(|n| n.est_cost)
+            .fold(None, |acc, c| Some(acc.map_or(c, |a: f64| a.max(c))))
+    }
+
+    pub fn top_rows(&self) -> Option<f64> {
+        self.est_rows
+            .or_else(|| self.walk().find_map(|n| n.est_rows))
+    }
+
+    /// The cost- and estimate-free reduction that the gate compares.
+    ///
+    /// Everything that changes when a query gets slower in a way a plan can
+    /// express is kept: which operator, over which relation, through which
+    /// index, with which join and grouping strategy. Everything that moves
+    /// on its own between two runs of the same query is dropped.
+    pub fn shape(&self) -> Shape {
+        let mut out = String::new();
+        self.write_shape(&mut out, 0);
+        Shape(out)
+    }
+
+    fn write_shape(&self, out: &mut String, depth: usize) {
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+        out.push_str(&self.operator);
+        for (label, value) in [
+            ("rel", self.relation.as_deref()),
+            ("index", self.index.as_deref()),
+            ("join", self.join_type.as_deref()),
+            ("strategy", self.strategy.as_deref()),
+            ("direction", self.direction.as_deref()),
+        ] {
+            if let Some(v) = value {
+                out.push(' ');
+                out.push_str(label);
+                out.push('=');
+                out.push_str(v);
+            }
+        }
+        if let Some(note) = &self.note {
+            out.push_str(" note=");
+            out.push_str(note);
+        }
+        out.push('\n');
+        for child in &self.children {
+            child.write_shape(out, depth + 1);
+        }
+    }
+}
+
+/// A plan reduced to what the gate compares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shape(pub String);
+
+impl Shape {
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.0.lines()
+    }
+
+    /// One-line form for tables and PR comments.
+    pub fn summary(&self) -> String {
+        let parts: Vec<&str> = self.0.lines().map(str::trim).collect();
+        parts.join(" > ")
+    }
+}
+
+impl fmt::Display for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryPlan {
+    /// Stable identifier, normally the query file's stem.
+    pub name: String,
+    pub sql: String,
+    pub root: PlanNode,
+    /// Set when the engine refused to produce a comparable plan at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+impl QueryPlan {
+    pub fn shape(&self) -> Shape {
+        self.root.shape()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(rel: &str, rows: f64) -> PlanNode {
+        let mut n = PlanNode::new("Seq Scan");
+        n.relation = Some(rel.into());
+        n.est_rows = Some(rows);
+        n.full_scan = true;
+        n
+    }
+
+    fn idx(rel: &str, index: &str) -> PlanNode {
+        let mut n = PlanNode::new("Index Scan");
+        n.relation = Some(rel.into());
+        n.index = Some(index.into());
+        n
+    }
+
+    #[test]
+    fn shape_ignores_costs_and_estimates() {
+        let mut a = PlanNode::new("Aggregate");
+        a.est_cost = Some(10.0);
+        a.children = vec![scan("orders", 1.0)];
+        let mut b = PlanNode::new("Aggregate");
+        b.est_cost = Some(99_999.0);
+        b.children = vec![scan("orders", 5_000_000.0)];
+        assert_eq!(a.shape(), b.shape());
+    }
+
+    #[test]
+    fn shape_notices_a_lost_index() {
+        let mut with = PlanNode::new("Aggregate");
+        with.children = vec![idx("orders", "orders_status_idx")];
+        let mut without = PlanNode::new("Aggregate");
+        without.children = vec![scan("orders", 5_000_000.0)];
+        assert_ne!(with.shape(), without.shape());
+    }
+
+    #[test]
+    fn walk_visits_every_node_parents_first() {
+        let mut root = PlanNode::new("Gather");
+        let mut mid = PlanNode::new("Nested Loop");
+        mid.children = vec![idx("a", "a_pkey"), scan("b", 10.0)];
+        root.children = vec![mid];
+        let ops: Vec<&str> = root.walk().map(|n| n.operator.as_str()).collect();
+        assert_eq!(ops, ["Gather", "Nested Loop", "Index Scan", "Seq Scan"]);
+    }
+
+    #[test]
+    fn index_and_relation_inventories() {
+        let mut root = PlanNode::new("Nested Loop");
+        root.children = vec![idx("orders", "orders_pkey"), scan("customers", 200_000.0)];
+        assert_eq!(
+            root.indexes_used(),
+            BTreeSet::from([("orders".to_string(), "orders_pkey".to_string())])
+        );
+        assert_eq!(
+            root.relations(),
+            BTreeSet::from(["orders".to_string(), "customers".to_string()])
+        );
+        assert_eq!(root.full_scans().len(), 1);
+    }
+
+    #[test]
+    fn max_cost_survives_costs_hanging_off_children() {
+        let mut root = PlanNode::new("Nested Loop");
+        let mut a = idx("orders", "orders_pkey");
+        a.est_cost = Some(4.0);
+        let mut b = scan("customers", 10.0);
+        b.est_cost = Some(812.5);
+        root.children = vec![a, b];
+        assert_eq!(root.max_cost(), Some(812.5));
+    }
+
+    #[test]
+    fn summary_is_one_line() {
+        let mut root = PlanNode::new("Aggregate");
+        root.children = vec![scan("orders", 1.0)];
+        assert_eq!(root.shape().summary(), "Aggregate > Seq Scan rel=orders");
+    }
+}

@@ -1,0 +1,133 @@
+name: phantomrows
+description: Catch production query-plan regressions in a pull request, using production statistics and zero production rows
+branding:
+  icon: activity
+  color: purple
+
+inputs:
+  url:
+    description: Connection URL of the empty shadow database (postgres://, mysql:// or mariadb://)
+    required: true
+  queries:
+    description: Directory of .sql files to check, or a single file
+    required: true
+  stats:
+    description: Statistics document exported from production. Injected before explaining when given.
+    required: false
+  baseline:
+    description: Plans recorded from the base branch. Without it every query is reported as new.
+    required: false
+  fail-on:
+    description: Comma-separated rules that fail the run. Defaults to index-lost,full-scan-large. Use "none" to report only.
+    required: false
+  warn-only:
+    description: Report findings but always succeed
+    required: false
+    default: 'false'
+  max-cost-ratio:
+    description: Allowed growth in estimated cost
+    required: false
+    default: '2.0'
+  large-table-rows:
+    description: Row count at which a relation counts as large
+    required: false
+    default: '100000'
+  comment:
+    description: Keep a single pull-request comment updated with the report
+    required: false
+    default: 'true'
+  version:
+    description: Release of phantomrows to use, or "latest"
+    required: false
+    default: 'latest'
+  github-token:
+    description: Token used to post the comment
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  report:
+    description: Path to the Markdown report
+    value: ${{ steps.check.outputs.report }}
+  errors:
+    description: Number of blocking findings
+    value: ${{ steps.check.outputs.errors }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install phantomrows
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)   TARGET=x86_64-unknown-linux-musl ;;
+          Linux-ARM64) TARGET=aarch64-unknown-linux-musl ;;
+          macOS-X64)   TARGET=x86_64-apple-darwin ;;
+          macOS-ARM64) TARGET=aarch64-apple-darwin ;;
+          *) echo "::error::phantomrows has no binary for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        mkdir -p "${RUNNER_TEMP}/phantomrows"
+        if [ "$VERSION" = "latest" ]; then
+          gh release download --repo "${GITHUB_ACTION_REPOSITORY:-mysma-9403/phantomrows}" \
+            --pattern "phantomrows-${TARGET}.tar.gz" --dir "${RUNNER_TEMP}/phantomrows"
+        else
+          gh release download "$VERSION" --repo "${GITHUB_ACTION_REPOSITORY:-mysma-9403/phantomrows}" \
+            --pattern "phantomrows-${TARGET}.tar.gz" --dir "${RUNNER_TEMP}/phantomrows"
+        fi
+        tar -xzf "${RUNNER_TEMP}/phantomrows/phantomrows-${TARGET}.tar.gz" \
+            -C "${RUNNER_TEMP}/phantomrows"
+        echo "${RUNNER_TEMP}/phantomrows" >> "$GITHUB_PATH"
+
+    - name: Check query plans
+      id: check
+      shell: bash
+      env:
+        PHANTOMROWS_URL: ${{ inputs.url }}
+      run: |
+        set -uo pipefail
+        args=(check --url "$PHANTOMROWS_URL" --queries "${{ inputs.queries }}")
+        [ -n "${{ inputs.stats }}" ]    && args+=(--stats "${{ inputs.stats }}")
+        [ -n "${{ inputs.baseline }}" ] && args+=(--baseline "${{ inputs.baseline }}")
+        [ -n "${{ inputs.fail-on }}" ]  && args+=(--fail-on "${{ inputs.fail-on }}")
+        [ "${{ inputs.warn-only }}" = "true" ] && args+=(--warn-only)
+        args+=(--max-cost-ratio "${{ inputs.max-cost-ratio }}")
+        args+=(--large-table-rows "${{ inputs.large-table-rows }}")
+
+        report="${RUNNER_TEMP}/phantomrows-report.md"
+        # Annotations for the Checks UI, then the same findings as Markdown.
+        phantomrows "${args[@]}" --format github
+        status=$?
+        phantomrows "${args[@]}" --format markdown > "$report" || true
+        phantomrows "${args[@]}" --format json > "${RUNNER_TEMP}/phantomrows-report.json" || true
+        errors=$(python3 -c "import json;print(sum(1 for f in json.load(open('${RUNNER_TEMP}/phantomrows-report.json'))['findings'] if f['severity']=='error'))" 2>/dev/null || echo 0)
+        {
+          echo "report=$report"
+          echo "errors=$errors"
+        } >> "$GITHUB_OUTPUT"
+        cat "$report" >> "$GITHUB_STEP_SUMMARY"
+        exit $status
+
+    - name: Update the pull-request comment
+      if: ${{ always() && inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPORT: ${{ steps.check.outputs.report }}
+      run: |
+        set -uo pipefail
+        [ -f "$REPORT" ] || exit 0
+        marker='<!-- phantomrows:report -->'
+        pr='${{ github.event.pull_request.number }}'
+        existing=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" --paginate \
+          --jq "[.[] | select(.body | startswith(\"${marker}\")) | .id] | first // empty" || true)
+        if [ -n "$existing" ]; then
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" \
+            -F body=@"$REPORT" >/dev/null && echo "updated comment ${existing}"
+        else
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" \
+            -F body=@"$REPORT" >/dev/null && echo "posted a new comment"
+        fi

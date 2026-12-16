@@ -1,0 +1,2 @@
+SELECT * FROM orders
+WHERE created_at >= TIMESTAMPTZ '2026-11-01' AND created_at < TIMESTAMPTZ '2026-11-08';

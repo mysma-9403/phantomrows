@@ -1,0 +1,32 @@
+[package]
+name = "phantomrows"
+description = "Catch production query-plan regressions in CI using production statistics and zero production rows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "phantomrows"
+path = "src/main.rs"
+
+[dependencies]
+phantomrows-core.workspace = true
+phantomrows-pg.workspace = true
+phantomrows-mysql.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+mysql_async.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+owo-colors.workspace = true

@@ -1,0 +1,20 @@
+# Shadow PostgreSQL for phantomrows: stock postgres with the planner hook
+# preloaded and autovacuum switched off, so injected statistics survive.
+ARG PG_MAJOR=18
+FROM postgres:${PG_MAJOR} AS build
+ARG PG_MAJOR
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential "postgresql-server-dev-${PG_MAJOR}" \
+ && rm -rf /var/lib/apt/lists/*
+COPY ext/phantomrows /src
+WORKDIR /src
+RUN make clean && make && make install
+
+FROM postgres:${PG_MAJOR}
+ARG PG_MAJOR
+LABEL org.opencontainers.image.title="phantomrows shadow postgres" \
+      org.opencontainers.image.description="PostgreSQL with the phantomrows planner hook preloaded" \
+      org.opencontainers.image.licenses="PostgreSQL"
+COPY --from=build /usr/lib/postgresql/${PG_MAJOR}/lib/phantomrows.so /usr/lib/postgresql/${PG_MAJOR}/lib/
+# autovacuum would ANALYZE the empty tables and wipe the injected statistics.
+CMD ["postgres", "-c", "shared_preload_libraries=phantomrows", "-c", "autovacuum=off", "-c", "track_counts=off"]

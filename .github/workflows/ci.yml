@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --all-features
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-features --workspace
+
+  # The claim this project makes is that a zero-row shadow reproduces
+  # production plans. This job checks that claim on every commit, against real
+  # servers, rather than trusting the unit tests.
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin phantomrows
+      - name: Build the shadow PostgreSQL image
+        run: docker build -f docker/Dockerfile.shadow-postgres -t phantomrows/shadow-postgres:18 .
+      - name: PostgreSQL end to end
+        run: ./scripts/integration-test.sh postgres
+      - name: MySQL end to end
+        run: ./scripts/integration-test.sh mysql
+      - name: MariaDB end to end
+        run: ./scripts/integration-test.sh mariadb
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the planner hook against PostgreSQL 18
+        run: docker build -f docker/Dockerfile.shadow-postgres -t phantomrows/shadow-postgres:18 .
+      - name: The hook must change the plan, not merely load
+        run: ./scripts/hook-attribution-test.sh

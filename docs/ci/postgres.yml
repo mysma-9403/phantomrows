@@ -1,0 +1,39 @@
+# Checking PostgreSQL query plans in a pull request.
+#
+# The statistics file is committed to the repository here, refreshed by a
+# scheduled job against a read replica. Keep it out of the repository and in
+# an artifact or object store if your redaction policy calls for that.
+name: Query plans
+
+on: pull_request
+
+jobs:
+  plans:
+    runs-on: ubuntu-latest
+    services:
+      shadow:
+        # Stock postgres:18 will not do: it has no planner hook, so injected
+        # statistics are rescaled away and every query estimates one row.
+        image: ghcr.io/mysma-9403/phantomrows-shadow-postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: shop
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SHADOW_URL: postgres://postgres:postgres@localhost:5432/shop
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply the schema this pull request would deploy
+        run: psql "$SHADOW_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+
+      - uses: mysma-9403/phantomrows@v0
+        with:
+          url: ${{ env.SHADOW_URL }}
+          stats: db/production-stats.json
+          queries: db/queries
+          baseline: .phantomrows/baseline.json
+          comment: true

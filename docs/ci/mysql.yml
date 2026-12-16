@@ -1,0 +1,41 @@
+# Checking MySQL query plans in a pull request.
+#
+# Read docs/engines.md before relying on this. On MySQL the shadow cannot
+# reproduce indexed range selectivity, so the gate is scoped to detecting
+# queries that have no usable index against a large table. That is the most
+# common production failure, and it is not the only one.
+name: Query plans
+
+on: pull_request
+
+jobs:
+  plans:
+    runs-on: ubuntu-latest
+    services:
+      shadow:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: shop
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -proot"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      SHADOW_URL: mysql://root:root@127.0.0.1:3306/shop
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep the shadow from recalculating the statistics away
+        run: |
+          mysql -h127.0.0.1 -uroot -proot -e "SET GLOBAL innodb_stats_auto_recalc=OFF;"
+
+      - name: Apply the schema this pull request would deploy
+        run: mysql -h127.0.0.1 -uroot -proot shop < db/schema.sql
+
+      - uses: mysma-9403/phantomrows@v0
+        with:
+          url: ${{ env.SHADOW_URL }}
+          stats: db/production-stats.json
+          queries: db/queries
+          baseline: .phantomrows/baseline.json

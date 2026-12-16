@@ -1,0 +1,41 @@
+name: Bug report
+description: Something behaves differently than documented
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: phantomrows version
+      placeholder: "phantomrows --version"
+    validations: { required: true }
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine
+      options: [PostgreSQL, MySQL, MariaDB]
+    validations: { required: true }
+  - type: input
+    id: server
+    attributes:
+      label: Server version
+      placeholder: "SELECT version()"
+    validations: { required: true }
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `phantomrows doctor --url ...`
+      render: text
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations: { required: true }
+  - type: textarea
+    id: plans
+    attributes:
+      label: The plans involved
+      description: >
+        `EXPLAIN (FORMAT JSON)` from production and from the shadow, if you
+        have both. Redact anything you need to.
+      render: json
