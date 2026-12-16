@@ -1,0 +1,79 @@
+name: Plan guard
+
+# phantomrows guarding phantomrows. Every pull request that touches the
+# benchmark queries is checked the way a user's pull request would be: a
+# shadow database with no rows, carrying statistics exported from a
+# 500 000-row production database, explains the base branch's queries for a
+# baseline and then the pull request's, and comments with the difference.
+on:
+  pull_request:
+    paths:
+      - 'bench/queries/**'
+      - 'bench/schema/**'
+      - 'crates/**'
+      - 'ext/**'
+      - '.github/workflows/plan-guard.yml'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin phantomrows
+
+      - name: Build the shadow image
+        run: docker build -f docker/Dockerfile.shadow-postgres -t phantomrows/shadow-postgres:18 .
+
+      - name: Production statistics in an empty shadow
+        id: shadow
+        run: echo "url=$(./scripts/shadow-up.sh | tail -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Record the baseline from the base branch
+        env:
+          PHANTOMROWS_URL: ${{ steps.shadow.outputs.url }}
+        run: |
+          set -euo pipefail
+          git worktree add /tmp/base "origin/${GITHUB_BASE_REF}"
+          ./target/release/phantomrows baseline \
+            --queries /tmp/base/bench/queries/pg --out /tmp/baseline.json
+
+      - name: Check this pull request's queries
+        id: check
+        env:
+          PHANTOMROWS_URL: ${{ steps.shadow.outputs.url }}
+        run: |
+          set -uo pipefail
+          ./target/release/phantomrows check \
+            --queries bench/queries/pg --baseline /tmp/baseline.json --format github
+          status=$?
+          ./target/release/phantomrows check \
+            --queries bench/queries/pg --baseline /tmp/baseline.json --format markdown \
+            > /tmp/report.md || true
+          cat /tmp/report.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Comment on the pull request
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          [ -f /tmp/report.md ] || exit 0
+          marker='<!-- phantomrows:report -->'
+          pr='${{ github.event.pull_request.number }}'
+          existing=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" --paginate \
+            --jq "[.[] | select(.body | startswith(\"${marker}\")) | .id] | first // empty" || true)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F body=@/tmp/report.md >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" -F body=@/tmp/report.md >/dev/null
+          fi

@@ -6,8 +6,11 @@ name: Shadow image
 on:
   push:
     branches: [main]
-    paths: ['ext/**', 'docker/**', '.github/workflows/shadow-image.yml']
-  push_tags:
+    tags: ['v*']
+    paths:
+      - 'ext/**'
+      - 'docker/**'
+      - '.github/workflows/shadow-image.yml'
   workflow_dispatch:
 
 permissions:
