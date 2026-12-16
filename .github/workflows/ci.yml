@@ -56,6 +56,36 @@ jobs:
       - name: MariaDB end to end
         run: ./scripts/integration-test.sh mariadb
 
+  # The Action's own download and comment paths are not covered by the
+  # integration suite, which calls the binary directly. This job runs the
+  # Action as a user would, against the published release.
+  action:
+    runs-on: ubuntu-latest
+    services:
+      shadow:
+        image: ghcr.io/mysma-9403/phantomrows-shadow-postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: shop
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SHADOW_URL: postgres://postgres:postgres@localhost:5432/shop
+    steps:
+      - uses: actions/checkout@v7
+      - name: Apply the schema
+        run: psql "$SHADOW_URL" -v ON_ERROR_STOP=1 -f bench/schema/pg-schema.sql
+      - uses: ./
+        with:
+          url: ${{ env.SHADOW_URL }}
+          queries: bench/queries/pg
+          # No statistics and no baseline: every query comes back as new, which
+          # is the path a first-time user takes.
+          warn-only: 'true'
+          comment: 'false'
+
   extension:
     runs-on: ubuntu-latest
     steps:

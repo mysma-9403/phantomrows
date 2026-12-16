@@ -36,7 +36,12 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
+      # Without an explicit ref a workflow_dispatch builds the default branch
+      # and attaches it to the tag, so the release source and the release
+      # binaries disagree.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -87,6 +92,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: actions/download-artifact@v8
         with:
           path: dist
