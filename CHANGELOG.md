@@ -4,7 +4,7 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic
 versioning.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-16
 
 ### Fixed
 
@@ -65,4 +65,5 @@ First release.
 - A unique-key lookup against an empty MySQL shadow answers
   "Impossible WHERE" and is reported as not evaluable.
 
+[0.1.1]: https://github.com/mysma-9403/phantomrows/releases/tag/v0.1.1
 [0.1.0]: https://github.com/mysma-9403/phantomrows/releases/tag/v0.1.0
