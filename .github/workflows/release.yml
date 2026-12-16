@@ -75,7 +75,7 @@ jobs:
       - uses: actions/attest-build-provenance@v1
         with:
           subject-path: dist/*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz*
