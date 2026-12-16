@@ -94,6 +94,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -106,3 +107,18 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" dist/* --generate-notes --verify-tag || \
             gh release upload "$TAG" dist/* --clobber
+
+      # Workflows reference the Action as @v0, so the major alias has to follow
+      # each release. Left to a human it drifts, and then every documented
+      # workflow fails on a reference that does not resolve.
+      - name: Move the major version alias
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          major=${TAG%%.*}
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa "$major" -m "phantomrows $TAG" "$TAG^{commit}"
+          git push -f origin "refs/tags/$major"
+          echo "$major now points at $TAG"
