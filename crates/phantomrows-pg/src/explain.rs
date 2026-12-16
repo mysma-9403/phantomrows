@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use phantomrows_core::plan::{PlanNode, QueryPlan};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 /// Run `EXPLAIN (FORMAT JSON)` for one statement.
@@ -64,11 +65,35 @@ pub async fn explain_many(
     queries: &[(String, String)],
     setup: &[String],
 ) -> Result<Vec<QueryPlan>> {
+    let sizes = relation_sizes(client).await.unwrap_or_default();
     let mut out = Vec::with_capacity(queries.len());
     for (name, sql) in queries {
-        out.push(explain(client, name, sql, setup).await?);
+        let mut plan = explain(client, name, sql, setup).await?;
+        plan.root.annotate_relation_rows(&sizes);
+        out.push(plan);
     }
     Ok(out)
+}
+
+/// Row counts from the catalog, so a scan can be sized by what it reads
+/// rather than by what its filter lets through.
+pub async fn relation_sizes(client: &Client) -> Result<BTreeMap<String, f64>> {
+    let rows = client
+        .query(
+            "SELECT c.relname::text, c.reltuples::float8
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relkind IN ('r', 'm', 'p')
+                AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                AND c.reltuples >= 0",
+            &[],
+        )
+        .await
+        .context("could not read relation sizes")?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, f64>(1)))
+        .collect())
 }
 
 /// Translate `EXPLAIN (FORMAT JSON)` output into the shared model.
@@ -120,7 +145,19 @@ fn node_from(v: &Value) -> PlanNode {
         node.strategy = Some(strategy_bits.join("/"));
     }
 
-    node.full_scan = node.operator == "Seq Scan";
+    // An index scan with no index condition is a full read of the index:
+    // the predicate could not be turned into a seek, so every entry is read
+    // and filtered. That is the regression hiding behind "it still uses the
+    // index".
+    let indexed_access = matches!(
+        node.operator.as_str(),
+        "Index Scan" | "Index Only Scan" | "Bitmap Index Scan"
+    );
+    let has_index_cond = v
+        .get("Index Cond")
+        .and_then(Value::as_str)
+        .is_some_and(|c| !c.is_empty());
+    node.full_scan = node.operator == "Seq Scan" || (indexed_access && !has_index_cond);
 
     if v.get("Disabled").and_then(Value::as_bool).unwrap_or(false) {
         node.note = Some("disabled".to_string());
@@ -181,6 +218,7 @@ mod tests {
                       "Index Name": "orders_status_idx",
                       "Relation Name": "orders",
                       "Alias": "orders",
+                      "Index Cond": "(status = 'shipped'::text)",
                       "Total Cost": 61697.42,
                       "Plan Rows": 2083329,
                       "Plan Width": 0
@@ -258,6 +296,41 @@ mod tests {
         assert!(parse_plan("not json").is_err());
         assert!(parse_plan("[]").is_err());
         assert!(parse_plan(r#"[{"NoPlan":1}]"#).is_err());
+    }
+
+    /// Captured from the demo pull request: `lower(status) = 'refunded'` can
+    /// still be answered from the index on `status`, by reading all of it.
+    const FULL_INDEX_SCAN: &str = r#"[
+      {"Plan": {
+        "Node Type": "Aggregate", "Strategy": "Plain", "Total Cost": 8216.0,
+        "Plan Rows": 1,
+        "Plans": [
+          {"Node Type": "Index Only Scan", "Scan Direction": "Forward",
+           "Index Name": "orders_status_idx", "Relation Name": "orders",
+           "Filter": "(lower(status) = 'refunded'::text)",
+           "Total Cost": 8214.0, "Plan Rows": 2500}
+        ]}}
+    ]"#;
+
+    #[test]
+    fn an_index_scan_with_no_index_condition_reads_the_whole_index() {
+        // The regression that hides behind "it still uses the index": the
+        // predicate became a filter, so every entry is read.
+        let root = parse_plan(FULL_INDEX_SCAN).unwrap();
+        let scans = root.full_scans();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].index.as_deref(), Some("orders_status_idx"));
+        assert_eq!(
+            scans[0].est_rows,
+            Some(2500.0),
+            "the node emits few rows, which is why it must not be sized by them"
+        );
+    }
+
+    #[test]
+    fn an_index_seek_is_not_a_full_scan() {
+        let root = parse_plan(PARALLEL_AGG).unwrap();
+        assert!(root.full_scans().is_empty());
     }
 
     #[test]

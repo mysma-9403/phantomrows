@@ -28,9 +28,21 @@ pub struct PlanNode {
     pub est_rows: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub est_cost: Option<f64>,
-    /// True when the node reads a whole relation without an index.
+    /// True when the node reads a whole relation or a whole index.
+    ///
+    /// A sequential scan qualifies, and so does an index scan with no index
+    /// condition: `WHERE lower(status) = 'x'` can still be answered from an
+    /// index on `status`, by reading all of it and filtering. That reads
+    /// everything just as a sequential scan does.
     #[serde(default)]
     pub full_scan: bool,
+    /// How many rows the relation holds, from the catalog.
+    ///
+    /// `est_rows` on a scan node is what the node *emits* after its filter,
+    /// so a selective predicate against a huge table emits almost nothing.
+    /// Sizing a scan by that number misses the most dangerous case there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_rows: Option<f64>,
     /// Something the engine said instead of a plan, such as MySQL's
     /// "Impossible WHERE noticed after reading const tables".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,6 +63,7 @@ impl PlanNode {
             est_rows: None,
             est_cost: None,
             full_scan: false,
+            relation_rows: None,
             note: None,
             children: Vec::new(),
         }
@@ -81,6 +94,24 @@ impl PlanNode {
 
     pub fn full_scans(&self) -> Vec<&PlanNode> {
         self.walk().filter(|n| n.full_scan).collect()
+    }
+
+    /// How many rows a scan node actually reads: the relation's size when it
+    /// is known, and the node's own estimate otherwise.
+    pub fn rows_read(&self) -> Option<f64> {
+        self.relation_rows.or(self.est_rows)
+    }
+
+    /// Attach catalog row counts to every scan node, by relation name.
+    pub fn annotate_relation_rows(&mut self, sizes: &std::collections::BTreeMap<String, f64>) {
+        if let Some(rel) = &self.relation {
+            if let Some(rows) = sizes.get(rel) {
+                self.relation_rows = Some(*rows);
+            }
+        }
+        for child in &mut self.children {
+            child.annotate_relation_rows(sizes);
+        }
     }
 
     /// Highest cost anywhere in the tree. PostgreSQL puts the total at the
@@ -251,6 +282,29 @@ mod tests {
         b.est_cost = Some(812.5);
         root.children = vec![a, b];
         assert_eq!(root.max_cost(), Some(812.5));
+    }
+
+    #[test]
+    fn rows_read_prefers_the_relation_size_over_the_filtered_output() {
+        let mut n = scan("orders", 42.0);
+        assert_eq!(n.rows_read(), Some(42.0));
+        n.relation_rows = Some(5_000_000.0);
+        assert_eq!(n.rows_read(), Some(5_000_000.0));
+    }
+
+    #[test]
+    fn annotation_reaches_nested_scan_nodes() {
+        use std::collections::BTreeMap;
+        let mut root = PlanNode::new("Aggregate");
+        root.children = vec![scan("orders", 1.0), idx("customers", "customers_pkey")];
+        let sizes = BTreeMap::from([
+            ("orders".to_string(), 5_000_000.0),
+            ("customers".to_string(), 200_000.0),
+        ]);
+        root.annotate_relation_rows(&sizes);
+        assert_eq!(root.children[0].relation_rows, Some(5_000_000.0));
+        assert_eq!(root.children[1].relation_rows, Some(200_000.0));
+        assert_eq!(root.relation_rows, None);
     }
 
     #[test]

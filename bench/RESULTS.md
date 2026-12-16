@@ -259,3 +259,11 @@ both are now covered by unit tests:
 * `full-scan-large` used to fire on every large scan, so three queries nobody
   had touched blocked the merge. A scan the baseline already performed is now
   reported as information; only a new one blocks.
+* `full-scan-large` also used to size a scan by the scan node's own row
+  estimate, which in PostgreSQL is what the node emits *after* its filter. A
+  pull request wrapping an indexed column in `lower()` therefore slipped
+  through: the plan still used `orders_status_idx`, so `index-lost` stayed
+  quiet, and the node emitted 2 500 rows while reading five million index
+  entries to produce them. Scans are now sized by the relation's row count
+  from the catalog, and an index scan with no index condition counts as
+  reading everything. The demo pull request that exposed this is kept open.

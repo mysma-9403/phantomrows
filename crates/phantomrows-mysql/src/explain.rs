@@ -169,7 +169,10 @@ fn table_node(t: &Value) -> PlanNode {
             other => Some(other.clone()),
         })
         .and_then(|c| c.as_f64());
-    node.full_scan = access == "ALL";
+    // "ALL" reads the whole table and "index" reads the whole index. Both read
+    // everything, and both are sized from the injected table cardinality, so
+    // both are verdicts this engine family can be trusted on.
+    node.full_scan = matches!(access, "ALL" | "index");
     if let Some(msg) = t.get("message").and_then(Value::as_str) {
         node.note = Some(msg.to_string());
     }
@@ -318,9 +321,20 @@ mod tests {
         assert_eq!(root.children.len(), 1);
         assert_eq!(root.children[0].operator, "index");
         assert!(
-            !root.children[0].full_scan,
-            "an index scan is not a full scan"
+            root.children[0].full_scan,
+            "access_type=index reads the whole index, which is a full read"
         );
+    }
+
+    #[test]
+    fn ref_and_range_access_are_not_full_reads() {
+        let (maria, _) = parse_plan(MARIADB_SINGLE_TABLE).unwrap();
+        assert!(
+            !maria.full_scan,
+            "ref access seeks, it does not read everything"
+        );
+        let (join, _) = parse_plan(MYSQL_JOIN).unwrap();
+        assert!(join.walk().all(|n| !n.full_scan));
     }
 
     #[test]

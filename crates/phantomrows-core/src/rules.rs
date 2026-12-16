@@ -234,7 +234,7 @@ fn full_scan_findings(
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for node in head.root.full_scans() {
-        let rows = node.est_rows.unwrap_or(0.0);
+        let rows = node.rows_read().unwrap_or(0.0);
         if rows < th.large_table_rows || !caps.estimate_is_trustworthy(node) {
             continue;
         }
@@ -249,14 +249,19 @@ fn full_scan_findings(
             (true, false) => Severity::Warning,
             (false, _) => Severity::Info,
         };
+        let through = node
+            .index
+            .as_deref()
+            .map(|i| format!(" through all of {i}"))
+            .unwrap_or_default();
         let message = if is_new {
             format!(
-                "now reads all of {relation}: {} estimated rows at that node",
+                "now reads all {} rows of {relation}{through}",
                 thousands(rows)
             )
         } else {
             format!(
-                "reads all of {relation}, as the baseline already did: {} estimated rows",
+                "reads all {} rows of {relation}{through}, as the baseline already did",
                 thousands(rows)
             )
         };
@@ -265,10 +270,14 @@ fn full_scan_findings(
             severity,
             query: head.name.clone(),
             message,
-            detail: is_new.then(|| {
-                "no index applies to this predicate, and the shadow is carrying production's \
-                 row count"
-                    .to_string()
+            detail: is_new.then(|| match node.index.as_deref() {
+                Some(index) => format!(
+                    "the predicate could not be turned into a condition on {index}, so every \
+                         entry is read and filtered"
+                ),
+                None => "no index applies to this predicate, and the shadow is carrying \
+                             production's row count"
+                    .to_string(),
             }),
             base_shape: base.map(QueryPlan::shape),
             head_shape: Some(head.shape()),
@@ -492,7 +501,8 @@ mod tests {
             .expect("finding");
         assert_eq!(scan.severity, Severity::Error);
         assert!(
-            scan.message.starts_with("now reads all of orders"),
+            scan.message
+                .starts_with("now reads all 5 000 000 rows of orders"),
             "{}",
             scan.message
         );
@@ -519,7 +529,52 @@ mod tests {
             "{}",
             scan.message
         );
+        assert!(scan.message.contains("5 000 000"), "{}", scan.message);
         assert!(!should_fail(&f));
+    }
+
+    #[test]
+    fn a_selective_filter_over_a_whole_index_is_still_a_full_read() {
+        // The case the first demo pull request exposed. The node emits 2 500
+        // rows, so sizing the scan by its own estimate misses it entirely,
+        // even though it reads five million index entries to get them.
+        let mut leaf = PlanNode::new("Index Only Scan");
+        leaf.relation = Some("orders".into());
+        leaf.index = Some("orders_status_idx".into());
+        leaf.est_rows = Some(2_500.0);
+        leaf.relation_rows = Some(5_000_000.0);
+        leaf.full_scan = true;
+        leaf.est_cost = Some(8_214.0);
+        let mut root = PlanNode::new("Aggregate");
+        root.est_cost = Some(8_216.0);
+        root.children = vec![leaf];
+        let head = plan("q04", "select 1", root);
+
+        let f = evaluate(
+            &head,
+            Some(&index_plan("q04")),
+            &pg(),
+            &Thresholds::default(),
+        );
+        let scan = f
+            .iter()
+            .find(|x| x.rule == RuleId::FullScanLarge)
+            .expect("a full read of five million index entries must be reported");
+        assert_eq!(scan.severity, Severity::Error);
+        assert!(
+            scan.message.contains("through all of orders_status_idx"),
+            "{}",
+            scan.message
+        );
+        assert!(
+            scan.detail
+                .as_deref()
+                .unwrap()
+                .contains("could not be turned into a condition"),
+            "{:?}",
+            scan.detail
+        );
+        assert!(should_fail(&f));
     }
 
     #[test]

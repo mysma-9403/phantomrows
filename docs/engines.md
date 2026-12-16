@@ -19,6 +19,14 @@ Every number here is measured, with the method and the raw output in
 Gate on everything. `--fail-on index-lost,full-scan-large,plan-shape-changed,cost-ratio`
 is reasonable here.
 
+`full-scan-large` means "reads all of a relation", which includes an index
+scan with no index condition and not only a sequential scan. A predicate like
+`lower(status) = 'refunded'` keeps using the index on `status` and reads every
+entry of it, so `index-lost` stays quiet and this rule is the one that fires.
+It is sized by the relation's row count from the catalog, because a scan
+node's own estimate is what its filter emits, which for a selective predicate
+on a huge table is almost nothing.
+
 The one thing to get right is the hook. `pg_restore_relation_stats()` writes
 `reltuples` into `pg_class`, and the planner then calls `estimate_rel_size()`,
 which reads the relation's real page count from the storage manager and

@@ -18,7 +18,7 @@ error q03-orders-by-status [index-lost] orders no longer uses orders_status_idx
       the baseline reached orders through orders_status_idx; this plan reaches it without any index
       baseline: Aggregate > Gather > Aggregate > Index Only Scan rel=orders index=orders_status_idx
       this PR:  Aggregate > Gather > Aggregate > Seq Scan rel=orders
-error q03-orders-by-status [full-scan-large] now reads all of orders: 1 660 691 estimated rows at that node
+error q03-orders-by-status [full-scan-large] now reads all 4 999 989 rows of orders
 
 12 checked, 2 error(s), 0 warning(s)
 $ echo $?
@@ -48,6 +48,13 @@ honest answer differs sharply by engine.
 
 **PostgreSQL 18:** everything. Plan shape, join order, index choice, row
 estimates, cost. Gate on all of it.
+
+One thing worth knowing about the rules: "reads all of a relation" counts an
+index scan with no index condition, not just a sequential scan.
+`WHERE lower(status) = 'x'` can still be answered from an index on `status`,
+by reading every entry and filtering, and it is sized by the relation's row
+count rather than by the handful of rows the filter lets through. That is the
+regression that hides behind "it still uses the index".
 
 **MySQL and MariaDB:** table scale, and the selectivity of predicates that
 have no usable index. Not indexed range selectivity, not per-value skew on an
