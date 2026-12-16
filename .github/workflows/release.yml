@@ -26,8 +26,10 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             cross: true
+          # Cross-compiled from the arm64 runner: the Intel macOS runners are
+          # retired and a job targeting one never gets assigned.
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
