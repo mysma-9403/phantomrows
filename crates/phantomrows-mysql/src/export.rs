@@ -1,9 +1,11 @@
 //! Reading statistics out of a MySQL or MariaDB catalog.
 
-use crate::model::{ColumnHistogram, EitsIndex, EitsTable, IndexStat, MysqlStats, TableStats};
+use crate::model::{
+    Blob, ColumnHistogram, EitsIndex, EitsTable, IndexStat, MysqlStats, TableStats,
+};
 use anyhow::{Context, Result};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Row, params};
+use mysql_async::{Conn, Row, Value, params};
 use phantomrows_core::envelope::{Engine, Envelope};
 use phantomrows_core::redact::{Policy, RedactionReport};
 use std::collections::BTreeMap;
@@ -48,21 +50,52 @@ const EITS_COLUMNS_SQL: &str = "
            avg_length, avg_frequency, hist_size, hist_type, histogram
       FROM mysql.column_stats WHERE db_name = :db";
 
-/// One row of `mysql.column_stats`, which has eleven columns and no tuple
-/// struct in the driver.
-type EitsColumnRow = (
-    String,         // db_name
-    String,         // table_name
-    String,         // column_name
-    Option<String>, // min_value
-    Option<String>, // max_value
-    Option<f64>,    // nulls_ratio
-    Option<f64>,    // avg_length
-    Option<f64>,    // avg_frequency
-    Option<i64>,    // hist_size
-    Option<String>, // hist_type
-    Option<String>, // histogram
-);
+/// `mysql.column_stats` is read column by column rather than into a tuple.
+///
+/// A tuple conversion panics on the first value that does not fit its
+/// declared type, which is how a MariaDB 10.11 binary histogram took the
+/// whole export down. These readers return `None` instead.
+fn raw_at(row: &Row, idx: usize) -> Option<Value> {
+    match row.as_ref(idx) {
+        Some(Value::NULL) | None => None,
+        Some(v) => Some(v.clone()),
+    }
+}
+
+fn text_at(row: &Row, idx: usize) -> Option<String> {
+    match raw_at(row, idx)? {
+        Value::Bytes(b) => String::from_utf8(b).ok(),
+        other => Some(format!("{other:?}")),
+    }
+}
+
+fn blob_at(row: &Row, idx: usize) -> Option<Blob> {
+    match raw_at(row, idx)? {
+        Value::Bytes(b) => Some(Blob::from_bytes(b)),
+        other => Some(Blob::Text(format!("{other:?}"))),
+    }
+}
+
+fn float_at(row: &Row, idx: usize) -> Option<f64> {
+    match raw_at(row, idx)? {
+        Value::Bytes(b) => String::from_utf8(b).ok()?.trim().parse().ok(),
+        Value::Double(d) => Some(d),
+        Value::Float(f) => Some(f as f64),
+        Value::Int(i) => Some(i as f64),
+        Value::UInt(u) => Some(u as f64),
+        _ => None,
+    }
+}
+
+fn int_at(row: &Row, idx: usize) -> Option<i64> {
+    match raw_at(row, idx)? {
+        Value::Bytes(b) => String::from_utf8(b).ok()?.trim().parse().ok(),
+        Value::Int(i) => Some(i),
+        Value::UInt(u) => Some(u as i64),
+        Value::Double(d) => Some(d as i64),
+        _ => None,
+    }
+}
 
 const EITS_INDEXES_SQL: &str = "
     SELECT db_name, table_name, index_name, prefix_arity, avg_frequency
@@ -178,7 +211,7 @@ pub async fn export(conn: &mut Conn, opts: &ExportOptions, policy: &Policy) -> R
                     table,
                     column,
                     data_type,
-                    histogram: allowed.then_some(histogram).flatten(),
+                    histogram: allowed.then_some(histogram).flatten().map(Blob::Text),
                     values_redacted: !allowed,
                     min_value: None,
                     max_value: None,
@@ -242,19 +275,13 @@ pub async fn export(conn: &mut Conn, opts: &ExportOptions, policy: &Policy) -> R
                 .await
                 .unwrap_or_default();
             for row in rows {
-                let (
-                    db,
-                    table,
-                    column,
-                    min_value,
-                    max_value,
-                    nulls_ratio,
-                    avg_length,
-                    avg_frequency,
-                    hist_size,
-                    hist_type,
-                    histogram,
-                ): EitsColumnRow = mysql_async::from_row(row);
+                let db = text_at(&row, 0).unwrap_or_else(|| database.clone());
+                let Some(table) = text_at(&row, 1) else {
+                    continue;
+                };
+                let Some(column) = text_at(&row, 2) else {
+                    continue;
+                };
                 if !keep(&table) {
                     continue;
                 }
@@ -272,15 +299,15 @@ pub async fn export(conn: &mut Conn, opts: &ExportOptions, policy: &Policy) -> R
                     table,
                     column,
                     data_type,
-                    histogram: allowed.then_some(histogram).flatten(),
+                    histogram: allowed.then(|| blob_at(&row, 10)).flatten(),
                     values_redacted: !allowed,
-                    min_value: allowed.then_some(min_value).flatten(),
-                    max_value: allowed.then_some(max_value).flatten(),
-                    nulls_ratio,
-                    avg_length,
-                    avg_frequency,
-                    hist_size,
-                    hist_type,
+                    min_value: allowed.then(|| blob_at(&row, 3)).flatten(),
+                    max_value: allowed.then(|| blob_at(&row, 4)).flatten(),
+                    nulls_ratio: float_at(&row, 5),
+                    avg_length: float_at(&row, 6),
+                    avg_frequency: float_at(&row, 7),
+                    hist_size: int_at(&row, 8),
+                    hist_type: text_at(&row, 9),
                 });
             }
         }

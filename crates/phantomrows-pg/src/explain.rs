@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use phantomrows_core::plan::{PlanNode, QueryPlan};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 /// Run `EXPLAIN (FORMAT JSON)` for one statement.
@@ -73,6 +73,24 @@ pub async fn explain_many(
         out.push(plan);
     }
     Ok(out)
+}
+
+/// Every index the database has, so a baseline referring to one that is gone
+/// can be told apart from the planner simply preferring another.
+pub async fn available_indexes(client: &Client) -> Result<BTreeSet<String>> {
+    let rows = client
+        .query(
+            "SELECT lower(t.relname::text) || '.' || lower(i.relname::text)
+               FROM pg_index x
+               JOIN pg_class i ON i.oid = x.indexrelid
+               JOIN pg_class t ON t.oid = x.indrelid
+               JOIN pg_namespace n ON n.oid = t.relnamespace
+              WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')",
+            &[],
+        )
+        .await
+        .context("could not list indexes")?;
+    Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
 /// Row counts from the catalog, so a scan can be sized by what it reads

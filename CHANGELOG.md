@@ -4,6 +4,37 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic
 versioning.
 
+## [Unreleased]
+
+### Fixed
+
+Three defects found by running 0.1.0 against a real 371-table MariaDB 10.11
+schema. None of them could surface on the synthetic benchmark.
+
+- **A binary histogram crashed the export.** MariaDB writes
+  `DOUBLE_PREC_HB` by default before 11.0, which is packed binary rather than
+  the JSON the exporter assumed, and the type conversion panicked. Statistics
+  values are now carried as bytes either way and restored as hex literals, so
+  a histogram is not truncated at its first NUL byte.
+- **`ALTER TABLE ... STATS_AUTO_RECALC=0` erased the statistics it was meant
+  to protect.** It ran after the injection, and MariaDB rebuilds the table on
+  `ALTER`, which makes InnoDB rewrite its statistics as zeros on an empty
+  table. It now runs first. On MariaDB this was masked by the
+  engine-independent statistics; on MySQL it would have been a silent no-op.
+- **`index-lost` missed an index the schema had dropped.** It asked only
+  whether the relation still used *some* index, so replacing a four-column
+  covering index with a one-column index passed silently while the sort it
+  used to avoid started happening for real. The rule now compares against the
+  indexes the database actually has, keyed by table, because index names
+  repeat across tables and a real schema carries backup copies that repeat
+  them. MySQL reports the alias rather than the table in a plan, so aliases
+  are resolved from the statement.
+
+### Added
+
+- `PlanNode::base_table`, filled in by resolving `FROM t a` and `JOIN t AS a`,
+  so schema questions are asked about the table rather than the alias.
+
 ## [0.1.0] - 2026-12-16
 
 First release.

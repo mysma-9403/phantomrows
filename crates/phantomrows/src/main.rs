@@ -464,27 +464,35 @@ async fn capture(
     url: &str,
     queries_path: &Path,
     no_dive_limit: bool,
-) -> Result<(Engine, Vec<QueryPlan>)> {
+) -> Result<(Engine, Vec<QueryPlan>, BTreeSet<String>)> {
     let engine = engine_of(url)?;
     let queries = queries::load(queries_path)?;
     let pairs: Vec<(String, String)> = queries.into_iter().map(|q| (q.name, q.sql)).collect();
     let setup = session_setup(engine, no_dive_limit);
 
-    let plans = match engine {
+    let (plans, indexes) = match engine {
         Engine::Postgres => {
             let client = pg_client(url).await?;
-            phantomrows_pg::explain_many(&client, &pairs, &setup).await?
+            let plans = phantomrows_pg::explain_many(&client, &pairs, &setup).await?;
+            let indexes = phantomrows_pg::explain::available_indexes(&client)
+                .await
+                .unwrap_or_default();
+            (plans, indexes)
         }
         Engine::Mysql | Engine::Mariadb => {
             let mut conn = my_conn(url).await?;
-            phantomrows_mysql::explain_many(&mut conn, &pairs, &setup).await?
+            let plans = phantomrows_mysql::explain_many(&mut conn, &pairs, &setup).await?;
+            let indexes = phantomrows_mysql::explain::available_indexes(&mut conn)
+                .await
+                .unwrap_or_default();
+            (plans, indexes)
         }
     };
-    Ok((engine, plans))
+    Ok((engine, plans, indexes))
 }
 
 async fn cmd_explain(args: ExplainArgs, label: &str) -> Result<i32> {
-    let (_, plans) = capture(&args.conn.url, &args.queries, args.no_dive_limit).await?;
+    let (_, plans, _) = capture(&args.conn.url, &args.queries, args.no_dive_limit).await?;
     let json = serde_json::to_string_pretty(&plans)?;
     std::fs::write(&args.out, json.as_bytes())
         .with_context(|| format!("could not write {}", args.out.display()))?;
@@ -507,13 +515,20 @@ fn gate(
     head: &[QueryPlan],
     base: &[QueryPlan],
     gate: &GateArgs,
+    available_indexes: Option<&BTreeSet<String>>,
 ) -> Result<(Report, i32)> {
     let caps = Capabilities::for_engine(engine);
     let thresholds = gate.thresholds()?;
     let mut findings: Vec<Finding> = Vec::new();
     for plan in head {
         let baseline = base.iter().find(|b| b.name == plan.name);
-        findings.extend(evaluate(plan, baseline, &caps, &thresholds));
+        findings.extend(evaluate(
+            plan,
+            baseline,
+            &caps,
+            &thresholds,
+            available_indexes,
+        ));
     }
     // A query that vanished from the pull request is not a regression, but it
     // is worth saying so rather than quietly dropping it.
@@ -553,7 +568,9 @@ fn cmd_diff(args: DiffArgs) -> Result<i32> {
     let engine = guess_engine(&base)
         .or_else(|| guess_engine(&head))
         .unwrap_or(Engine::Postgres);
-    let (report, code) = gate(engine, &head, &base, &args.gate)?;
+    // Plan files do not record the schema they were taken against, so a
+    // dropped index cannot be distinguished here; `check` can.
+    let (report, code) = gate(engine, &head, &base, &args.gate, None)?;
     emit(&report, args.gate.format);
     Ok(code)
 }
@@ -581,7 +598,8 @@ async fn cmd_check(args: CheckArgs) -> Result<i32> {
         })
         .await?;
     }
-    let (engine, plans) = capture(&args.conn.url, &args.queries, args.no_dive_limit).await?;
+    let (engine, plans, indexes) =
+        capture(&args.conn.url, &args.queries, args.no_dive_limit).await?;
     if let Some(path) = &args.save_plans {
         std::fs::write(path, serde_json::to_string_pretty(&plans)?.as_bytes())
             .with_context(|| format!("could not write {}", path.display()))?;
@@ -597,7 +615,7 @@ async fn cmd_check(args: CheckArgs) -> Result<i32> {
         }
         None => Vec::new(),
     };
-    let (report, code) = gate(engine, &plans, &baseline, &args.gate)?;
+    let (report, code) = gate(engine, &plans, &baseline, &args.gate, Some(&indexes))?;
     emit(&report, args.gate.format);
     Ok(code)
 }
@@ -753,6 +771,7 @@ mod tests {
             &[scan_plan("q1", 5_000_000.0)],
             &[index_plan("q1")],
             &gate_args(),
+            None,
         )
         .unwrap();
         assert_eq!(code, EXIT_FINDINGS);
@@ -768,6 +787,7 @@ mod tests {
             &[scan_plan("q1", 5_000_000.0)],
             &[index_plan("q1")],
             &a,
+            None,
         )
         .unwrap();
         assert_eq!(code, 0);
@@ -776,8 +796,14 @@ mod tests {
 
     #[test]
     fn a_query_dropped_from_the_pull_request_is_noted_not_failed() {
-        let (report, code) =
-            gate(Engine::Postgres, &[], &[index_plan("gone")], &gate_args()).unwrap();
+        let (report, code) = gate(
+            Engine::Postgres,
+            &[],
+            &[index_plan("gone")],
+            &gate_args(),
+            None,
+        )
+        .unwrap();
         assert_eq!(code, 0);
         assert_eq!(report.findings.len(), 1);
         assert!(report.findings[0].message.contains("not in this run"));

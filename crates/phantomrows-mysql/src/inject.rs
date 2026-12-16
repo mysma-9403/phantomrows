@@ -5,7 +5,7 @@
 //! values it cached when the table was created), and histograms go last
 //! because `ANALYZE TABLE ... UPDATE HISTOGRAM` is its own statement.
 
-use crate::model::MysqlStats;
+use crate::model::{Blob, MysqlStats};
 use crate::{MIN_HISTOGRAM_INJECT_MYSQL, ident, lit};
 use anyhow::{Context, Result};
 use mysql_async::Conn;
@@ -47,6 +47,21 @@ pub struct InjectReport {
 /// Build the statements that restore a statistics document.
 pub fn build_script(stats: &MysqlStats, opts: &InjectOptions) -> Vec<String> {
     let mut out = Vec::new();
+
+    // This has to come first. On MariaDB, ALTER TABLE rebuilds the table and
+    // InnoDB rewrites its statistics as part of that, so running it after the
+    // injection zeroes everything that was just written. Found against a real
+    // 371-table schema, where it survived only because MariaDB prefers the
+    // engine-independent statistics; on MySQL it would have been fatal.
+    if opts.freeze_auto_recalc {
+        for t in &stats.tables {
+            out.push(format!(
+                "ALTER TABLE {}.{} STATS_AUTO_RECALC=0",
+                ident(&t.database),
+                ident(&t.name)
+            ));
+        }
+    }
 
     for t in &stats.tables {
         out.push(format!(
@@ -111,8 +126,8 @@ pub fn build_script(stats: &MysqlStats, opts: &InjectOptions) -> Vec<String> {
                 lit(&h.database),
                 lit(&h.table),
                 lit(&h.column),
-                opt_lit(h.min_value.as_deref()),
-                opt_lit(h.max_value.as_deref()),
+                opt_blob(h.min_value.as_ref()),
+                opt_blob(h.max_value.as_ref()),
                 opt_num(h.nulls_ratio),
                 opt_num(h.avg_length),
                 opt_num(h.avg_frequency),
@@ -120,7 +135,7 @@ pub fn build_script(stats: &MysqlStats, opts: &InjectOptions) -> Vec<String> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "NULL".into()),
                 opt_lit(h.hist_type.as_deref()),
-                opt_lit(h.histogram.as_deref()),
+                opt_blob(h.histogram.as_ref()),
             ));
         }
     }
@@ -142,20 +157,13 @@ pub fn build_script(stats: &MysqlStats, opts: &InjectOptions) -> Vec<String> {
         out.push("FLUSH TABLES".to_string());
     }
 
-    if opts.freeze_auto_recalc {
-        for t in &stats.tables {
-            out.push(format!(
-                "ALTER TABLE {}.{} STATS_AUTO_RECALC=0",
-                ident(&t.database),
-                ident(&t.name)
-            ));
-        }
-    }
-
     // MySQL histograms are loaded by a statement, not by a table write.
     if stats.envelope.engine == Engine::Mysql {
         for h in &stats.histograms {
-            if let Some(json) = &h.histogram {
+            // MySQL's own histograms are always JSON, so a binary value here
+            // means the document came from MariaDB and does not belong in an
+            // ANALYZE statement.
+            if let Some(json) = h.histogram.as_ref().and_then(Blob::as_text) {
                 out.push(format!(
                     "ANALYZE TABLE {}.{} UPDATE HISTOGRAM ON {} USING DATA {}",
                     ident(&h.database),
@@ -172,6 +180,19 @@ pub fn build_script(stats: &MysqlStats, opts: &InjectOptions) -> Vec<String> {
 
 fn opt_lit(v: Option<&str>) -> String {
     v.map(lit).unwrap_or_else(|| "NULL".to_string())
+}
+
+/// Write a statistics value back in whichever form it came out.
+///
+/// A binary histogram goes back as a hex literal, because quoting its bytes
+/// as a string would truncate it at the first NUL and MariaDB would then read
+/// a corrupt histogram without complaining.
+fn opt_blob(v: Option<&Blob>) -> String {
+    match v {
+        None => "NULL".to_string(),
+        Some(Blob::Text(s)) => lit(s),
+        Some(Blob::Binary { hex }) => format!("X'{hex}'"),
+    }
 }
 
 fn opt_num(v: Option<f64>) -> String {
@@ -471,10 +492,12 @@ mod tests {
                 table: "orders".into(),
                 column: "total_cents".into(),
                 data_type: "bigint".into(),
-                histogram: Some(r#"{"buckets": [[111, 1840, 0.0039, 1772]]}"#.into()),
+                histogram: Some(Blob::Text(
+                    r#"{"buckets": [[111, 1840, 0.0039, 1772]]}"#.into(),
+                )),
                 values_redacted: false,
-                min_value: Some("111".into()),
-                max_value: Some("499999".into()),
+                min_value: Some(Blob::Text("111".into())),
+                max_value: Some(Blob::Text("499999".into())),
                 nulls_ratio: Some(0.0),
                 avg_length: Some(8.0),
                 avg_frequency: Some(10.0),
@@ -499,8 +522,11 @@ mod tests {
     #[test]
     fn table_statistics_are_replaced_with_production_values() {
         let script = build_script(&stats(Engine::Mysql), &InjectOptions::default());
-        assert!(script[0].contains("REPLACE INTO mysql.innodb_table_stats"));
-        assert!(script[0].contains("'shop', 'orders', NOW(), 5929820, 32512, 44666"));
+        let write = script
+            .iter()
+            .find(|x| x.contains("REPLACE INTO mysql.innodb_table_stats"))
+            .expect("a table statistics write");
+        assert!(write.contains("'shop', 'orders', NOW(), 5929820, 32512, 44666"));
     }
 
     #[test]
@@ -623,6 +649,33 @@ mod tests {
         assert_eq!(restricted.tables.len(), 1);
         assert_eq!(restricted.histograms.len(), 1);
         assert_eq!(restricted.eits_tables.len(), 1);
+    }
+
+    #[test]
+    fn a_binary_mariadb_histogram_goes_back_as_a_hex_literal() {
+        // MariaDB 10.11 writes DOUBLE_PREC_HB, which is packed binary. Quoting
+        // it as a string truncates at the first NUL and MariaDB then reads a
+        // corrupt histogram without complaining.
+        let mut s = stats(Engine::Mariadb);
+        s.histograms[0].histogram = Some(Blob::Binary {
+            hex: "00000aff".into(),
+        });
+        s.histograms[0].hist_type = Some("DOUBLE_PREC_HB".into());
+        let script = build_script(&s, &InjectOptions::default());
+        let col = script
+            .iter()
+            .find(|x| x.contains("mysql.column_stats"))
+            .expect("column_stats write");
+        assert!(col.contains("X'00000aff'"), "{col}");
+        assert!(col.contains("'DOUBLE_PREC_HB'"));
+    }
+
+    #[test]
+    fn a_binary_histogram_is_never_fed_to_analyze() {
+        let mut s = stats(Engine::Mysql);
+        s.histograms[0].histogram = Some(Blob::Binary { hex: "00ff".into() });
+        let script = build_script(&s, &InjectOptions::default());
+        assert!(!script.iter().any(|x| x.starts_with("ANALYZE TABLE")));
     }
 
     #[test]

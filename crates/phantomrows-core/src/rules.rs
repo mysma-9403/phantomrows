@@ -155,11 +155,21 @@ impl Thresholds {
 }
 
 /// Evaluate one query's plan, optionally against its baseline.
+///
+/// `available_indexes` holds `table.index` for every index the database has,
+/// lowercased. Keying by name alone is not enough: index names are per table
+/// in MySQL, and a real schema carries backup copies of a table that repeat
+/// its index names, so a dropped index still looks present.
+/// When it is known, an index the baseline used and the schema no longer
+/// contains is reported whatever else changed, because that is a fact about
+/// the schema rather than an estimate, and is therefore sound even on an
+/// engine whose estimates are not.
 pub fn evaluate(
     head: &QueryPlan,
     base: Option<&QueryPlan>,
     caps: &Capabilities,
     th: &Thresholds,
+    available_indexes: Option<&BTreeSet<String>>,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
 
@@ -194,7 +204,7 @@ pub fn evaluate(
         return out;
     };
 
-    out.extend(index_lost_findings(head, base, th));
+    out.extend(index_lost_findings(head, base, th, available_indexes));
     out.extend(shape_findings(head, base, caps, th));
     out.extend(ratio_findings(head, base, caps, th));
     out
@@ -286,13 +296,56 @@ fn full_scan_findings(
     out
 }
 
-fn index_lost_findings(head: &QueryPlan, base: &QueryPlan, th: &Thresholds) -> Vec<Finding> {
+fn index_lost_findings(
+    head: &QueryPlan,
+    base: &QueryPlan,
+    th: &Thresholds,
+    available_indexes: Option<&BTreeSet<String>>,
+) -> Vec<Finding> {
     let base_idx = base.root.indexes_used();
     let head_idx = head.root.indexes_used();
+    let base_by_table = base.root.indexes_by_table();
     let head_relations_with_index: BTreeSet<&String> = head_idx.iter().map(|(r, _)| r).collect();
+    let head_index_names: BTreeSet<&String> = head_idx.iter().map(|(_, i)| i).collect();
     let mut out = Vec::new();
+
     for (relation, index) in &base_idx {
-        if head_relations_with_index.contains(relation) {
+        // The real table, when the alias could be resolved.
+        let table = base_by_table
+            .iter()
+            .find(|(_, i)| i == index)
+            .map(|(t, _)| t.clone())
+            .unwrap_or_else(|| relation.clone());
+        // An index the schema no longer has. Substituting another index for it
+        // is not an estimate the shadow had to get right, so this holds on
+        // every engine. Asking only "does the relation still use some index"
+        // misses exactly this case: dropping a four-column covering index
+        // leaves a one-column index behind, the plan still says "index", and
+        // the sort it used to avoid now happens for real.
+        let key = format!("{}.{}", table.to_lowercase(), index.to_lowercase());
+        let gone = available_indexes.is_some_and(|have| !have.contains(&key));
+        if gone {
+            let replacement = head_idx
+                .iter()
+                .find(|(r, _)| r == relation)
+                .map(|(_, i)| format!(", falling back to {i}"))
+                .unwrap_or_else(|| ", with no index left to use".to_string());
+            out.push(Finding {
+                rule: RuleId::IndexLost,
+                severity: th.severity(RuleId::IndexLost),
+                query: head.name.clone(),
+                message: format!("{index} no longer exists{replacement}"),
+                detail: Some(format!(
+                    "the baseline reached {table} through {index}, and the schema in this \
+                     change does not have it"
+                )),
+                base_shape: Some(base.shape()),
+                head_shape: Some(head.shape()),
+            });
+            continue;
+        }
+        // The index still exists, but the relation is now reached without one.
+        if head_relations_with_index.contains(relation) || head_index_names.contains(index) {
             continue;
         }
         out.push(Finding {
@@ -460,6 +513,7 @@ mod tests {
             Some(&index_plan("q1")),
             &pg(),
             &Thresholds::default(),
+            None,
         );
         assert!(
             f.iter()
@@ -477,6 +531,7 @@ mod tests {
             None,
             &pg(),
             &Thresholds::default(),
+            None,
         );
         let scan = f
             .iter()
@@ -494,6 +549,7 @@ mod tests {
             Some(&index_plan("q1")),
             &pg(),
             &Thresholds::default(),
+            None,
         );
         let scan = f
             .iter()
@@ -518,6 +574,7 @@ mod tests {
             Some(&scan_plan("q1", 5_000_000.0)),
             &pg(),
             &Thresholds::default(),
+            None,
         );
         let scan = f
             .iter()
@@ -555,6 +612,7 @@ mod tests {
             Some(&index_plan("q04")),
             &pg(),
             &Thresholds::default(),
+            None,
         );
         let scan = f
             .iter()
@@ -587,6 +645,7 @@ mod tests {
             Some(&index_plan("q1")),
             &pg(),
             &Thresholds::default(),
+            None,
         );
         assert_eq!(
             f.iter().filter(|x| x.rule == RuleId::FullScanLarge).count(),
@@ -596,8 +655,65 @@ mod tests {
 
     #[test]
     fn a_small_full_scan_is_not_a_finding() {
-        let f = evaluate(&scan_plan("q1", 500.0), None, &pg(), &Thresholds::default());
+        let f = evaluate(
+            &scan_plan("q1", 500.0),
+            None,
+            &pg(),
+            &Thresholds::default(),
+            None,
+        );
         assert!(!f.iter().any(|x| x.rule == RuleId::FullScanLarge));
+    }
+
+    #[test]
+    fn an_index_the_schema_dropped_is_an_error_even_when_another_is_substituted() {
+        // Found against Swapie's real schema: dropping idx_books_active_feed
+        // left books_status_index behind, the plan still said "index", and
+        // nothing fired. The index being gone is a schema fact, so this holds
+        // on MariaDB too, where estimates do not.
+        let mut head = index_plan("q1");
+        head.root.children[0].index = Some("books_status_index".into());
+        let have = BTreeSet::from(["orders.books_status_index".to_string()]);
+        let f = evaluate(
+            &head,
+            Some(&index_plan("q1")),
+            &my(),
+            &Thresholds::default(),
+            Some(&have),
+        );
+        let lost = f
+            .iter()
+            .find(|x| x.rule == RuleId::IndexLost)
+            .expect("the dropped index must be reported");
+        assert_eq!(lost.severity, Severity::Error);
+        assert!(
+            lost.message
+                .contains("orders_status_idx no longer exists, falling back to books_status_index"),
+            "{}",
+            lost.message
+        );
+        assert!(should_fail(&f));
+    }
+
+    #[test]
+    fn a_different_index_choice_with_both_present_is_not_an_error() {
+        // The shadow picking another existing index is a cost decision, and
+        // on this engine family cost decisions are not trustworthy.
+        let mut head = index_plan("q1");
+        head.root.children[0].index = Some("orders_other_idx".into());
+        let have = BTreeSet::from([
+            "orders.orders_status_idx".to_string(),
+            "orders.orders_other_idx".to_string(),
+        ]);
+        let f = evaluate(
+            &head,
+            Some(&index_plan("q1")),
+            &my(),
+            &Thresholds::default(),
+            Some(&have),
+        );
+        assert!(!f.iter().any(|x| x.rule == RuleId::IndexLost));
+        assert!(!should_fail(&f));
     }
 
     #[test]
@@ -609,6 +725,7 @@ mod tests {
             Some(&index_plan("q1")),
             &my(),
             &Thresholds::default(),
+            None,
         );
         let shape = f
             .iter()
@@ -631,7 +748,7 @@ mod tests {
         th.fail_on.insert(RuleId::PlanShapeChanged);
         let mut head = index_plan("q1");
         head.root.children[0].index = Some("a_different_index".into());
-        let f = evaluate(&head, Some(&index_plan("q1")), &pg(), &th);
+        let f = evaluate(&head, Some(&index_plan("q1")), &pg(), &th, None);
         assert!(should_fail(&f));
     }
 
@@ -642,6 +759,7 @@ mod tests {
             Some(&index_plan("q1")),
             &my(),
             &Thresholds::default(),
+            None,
         );
         assert!(
             f.iter()
@@ -659,6 +777,7 @@ mod tests {
             Some(&index_plan("q1")),
             &my(),
             &Thresholds::default(),
+            None,
         );
         assert!(!f.iter().any(|x| x.rule == RuleId::FullScanLarge));
     }
@@ -672,6 +791,7 @@ mod tests {
             Some(&index_plan("q1")),
             &my(),
             &Thresholds::default(),
+            None,
         );
         assert!(!f.iter().any(|x| x.rule == RuleId::CostRatio));
     }
@@ -685,6 +805,7 @@ mod tests {
             Some(&index_plan("q1")),
             &pg(),
             &Thresholds::default(),
+            None,
         );
         let c = f
             .iter()
@@ -702,6 +823,7 @@ mod tests {
             Some(&index_plan("q1")),
             &my(),
             &Thresholds::default(),
+            None,
         );
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].rule, RuleId::NotEvaluable);

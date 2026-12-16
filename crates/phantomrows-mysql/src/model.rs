@@ -57,6 +57,67 @@ pub struct IndexStat {
     pub stat_description: String,
 }
 
+/// A statistics value that may or may not be text.
+///
+/// MariaDB stores a histogram in `mysql.column_stats` in whichever format
+/// `histogram_type` named when `ANALYZE` ran. `JSON_HB`, the default from
+/// 11.0, is JSON text. `DOUBLE_PREC_HB` and `SINGLE_PREC_HB`, the default
+/// before that and still what 10.11 produces, are packed binary full of NUL
+/// bytes. `min_value` and `max_value` can be binary for the same reason.
+///
+/// Treating all of it as text is how the exporter first crashed against a
+/// real MariaDB 10.11 schema, so the bytes are carried either way and
+/// restored byte for byte.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Blob {
+    Text(String),
+    Binary { hex: String },
+}
+
+impl Blob {
+    /// Classify raw bytes. A NUL rules out text even though it is valid
+    /// UTF-8, because no statistics value legitimately contains one and
+    /// MySQL would truncate the literal there.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(s) if !s.contains('\0') => Self::Text(s),
+            Ok(s) => Self::Binary {
+                hex: hex_encode(s.as_bytes()),
+            },
+            Err(e) => Self::Binary {
+                hex: hex_encode(e.as_bytes()),
+            },
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Binary { .. } => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Binary { hex } => hex.len() / 2,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnHistogram {
     pub database: String,
@@ -69,14 +130,14 @@ pub struct ColumnHistogram {
     /// redaction: `base64:type254:c2hpcHBlZA==` is the literal value
     /// `shipped`. The redaction policy decides whether it travels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub histogram: Option<String>,
+    pub histogram: Option<Blob>,
     #[serde(default)]
     pub values_redacted: bool,
     // MariaDB engine-independent column statistics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_value: Option<String>,
+    pub min_value: Option<Blob>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_value: Option<String>,
+    pub max_value: Option<Blob>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nulls_ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,4 +165,50 @@ pub struct EitsIndex {
     pub prefix_arity: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_frequency: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_histograms_stay_text() {
+        let b = Blob::from_bytes(br#"{"buckets": [[1, 2]]}"#.to_vec());
+        assert_eq!(b.as_text(), Some(r#"{"buckets": [[1, 2]]}"#));
+    }
+
+    #[test]
+    fn binary_histograms_are_carried_as_hex() {
+        // What MariaDB 10.11 actually returns for DOUBLE_PREC_HB.
+        let b = Blob::from_bytes(vec![0x00, 0x00, 0x0a, 0xff]);
+        assert!(b.as_text().is_none());
+        match &b {
+            Blob::Binary { hex } => assert_eq!(hex, "00000aff"),
+            Blob::Text(_) => panic!("NUL bytes are not text"),
+        }
+        assert_eq!(b.len(), 4);
+    }
+
+    #[test]
+    fn invalid_utf8_is_carried_too() {
+        let b = Blob::from_bytes(vec![0xff, 0xfe]);
+        assert!(matches!(b, Blob::Binary { .. }));
+    }
+
+    #[test]
+    fn blobs_round_trip_through_json() {
+        for original in [
+            Blob::Text("abc".into()),
+            Blob::Binary { hex: "00ff".into() },
+        ] {
+            let json = serde_json::to_string(&original).unwrap();
+            let back: Blob = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{original:?}"));
+        }
+        // Text serialises as a bare string, which keeps the file readable.
+        assert_eq!(
+            serde_json::to_string(&Blob::Text("x".into())).unwrap(),
+            "\"x\""
+        );
+    }
 }

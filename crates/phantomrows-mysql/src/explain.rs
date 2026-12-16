@@ -43,14 +43,29 @@ pub async fn explain(
         .with_context(|| format!("{name}: EXPLAIN failed"))?;
     let raw = raw.with_context(|| format!("{name}: EXPLAIN returned no plan"))?;
 
-    let (root, unavailable) =
+    let (mut root, unavailable) =
         parse_plan(&raw).with_context(|| format!("{name}: could not parse the plan"))?;
+    // MySQL reports the alias, not the table, so the statement is the only
+    // place the real table name can come from.
+    root.resolve_aliases(trimmed);
     Ok(QueryPlan {
         name: name.to_string(),
         sql: trimmed.to_string(),
         root,
         unavailable,
     })
+}
+
+/// Every index in the connected database. See the PostgreSQL counterpart.
+pub async fn available_indexes(conn: &mut Conn) -> Result<std::collections::BTreeSet<String>> {
+    let rows: Vec<String> = conn
+        .query(
+            "SELECT DISTINCT CONCAT(LOWER(table_name), '.', LOWER(index_name)) \
+               FROM information_schema.statistics WHERE table_schema = DATABASE()",
+        )
+        .await
+        .context("could not list indexes")?;
+    Ok(rows.into_iter().collect())
 }
 
 pub async fn explain_many(

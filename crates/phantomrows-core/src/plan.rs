@@ -16,6 +16,14 @@ pub struct PlanNode {
     pub operator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<String>,
+    /// The real table behind `relation` when that is an alias.
+    ///
+    /// PostgreSQL reports both; MySQL reports only the alias, so `FROM books
+    /// b` arrives as `b`. Index names are per table in MySQL, two tables can
+    /// carry the same index name, and telling a dropped index from a renamed
+    /// one needs the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_table: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +64,7 @@ impl PlanNode {
         Self {
             operator: operator.into(),
             relation: None,
+            base_table: None,
             index: None,
             join_type: None,
             strategy: None,
@@ -86,6 +95,38 @@ impl PlanNode {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Index use keyed by the real table, for questions about the schema
+    /// rather than about the plan.
+    pub fn indexes_by_table(&self) -> BTreeSet<(String, String)> {
+        self.walk()
+            .filter_map(|n| {
+                let table = n.base_table.as_ref().or(n.relation.as_ref())?;
+                Some((table.clone(), n.index.clone()?))
+            })
+            .collect()
+    }
+
+    /// Fill in `base_table` by reading the aliases out of the statement.
+    ///
+    /// Handles the `FROM tbl alias` and `JOIN tbl AS alias` forms, which is
+    /// what application SQL actually looks like. A node whose alias cannot be
+    /// resolved keeps `base_table` empty, and callers fall back to the alias.
+    pub fn resolve_aliases(&mut self, sql: &str) {
+        let map = alias_map(sql);
+        self.apply_aliases(&map);
+    }
+
+    fn apply_aliases(&mut self, map: &std::collections::BTreeMap<String, String>) {
+        if let Some(rel) = &self.relation {
+            if let Some(table) = map.get(&rel.to_lowercase()) {
+                self.base_table = Some(table.clone());
+            }
+        }
+        for child in &mut self.children {
+            child.apply_aliases(map);
+        }
     }
 
     pub fn relations(&self) -> BTreeSet<String> {
@@ -168,6 +209,62 @@ impl PlanNode {
             child.write_shape(out, depth + 1);
         }
     }
+}
+
+/// Map alias to table for the `FROM t a` and `JOIN t AS a` forms.
+pub fn alias_map(sql: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let words: Vec<String> = sql
+        .replace(['(', ')', ','], " ")
+        .split_whitespace()
+        .map(|w| w.trim_matches('`').to_string())
+        .collect();
+    let mut i = 0;
+    while i < words.len() {
+        let kw = words[i].to_lowercase();
+        if kw == "from" || kw == "join" {
+            if let Some(table) = words.get(i + 1) {
+                let table_l = table.to_lowercase();
+                // The table is its own alias, so an unaliased name resolves too.
+                out.insert(table_l.clone(), table.clone());
+                let mut j = i + 2;
+                if words.get(j).map(|w| w.to_lowercase()) == Some("as".to_string()) {
+                    j += 1;
+                }
+                if let Some(alias) = words.get(j) {
+                    let a = alias.to_lowercase();
+                    let reserved = matches!(
+                        a.as_str(),
+                        "where"
+                            | "on"
+                            | "join"
+                            | "inner"
+                            | "left"
+                            | "right"
+                            | "group"
+                            | "order"
+                            | "limit"
+                            | "union"
+                            | "having"
+                            | "set"
+                            | "using"
+                            | "straight_join"
+                            | "cross"
+                            | "natural"
+                            | "for"
+                            | "select"
+                    );
+                    if !reserved && a.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        out.insert(a, table.clone());
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// A plan reduced to what the gate compares.
@@ -305,6 +402,36 @@ mod tests {
         assert_eq!(root.children[0].relation_rows, Some(5_000_000.0));
         assert_eq!(root.children[1].relation_rows, Some(200_000.0));
         assert_eq!(root.relation_rows, None);
+    }
+
+    #[test]
+    fn aliases_resolve_to_their_tables() {
+        let m = alias_map(
+            "SELECT b.id FROM books b JOIN users AS u ON u.id = b.user_id WHERE b.status = 'active'",
+        );
+        assert_eq!(m.get("b").map(String::as_str), Some("books"));
+        assert_eq!(m.get("u").map(String::as_str), Some("users"));
+        assert_eq!(m.get("books").map(String::as_str), Some("books"));
+    }
+
+    #[test]
+    fn an_unaliased_table_is_not_confused_with_a_keyword() {
+        let m = alias_map("SELECT COUNT(*) FROM book_views WHERE view_date >= '2026-12-01'");
+        assert_eq!(m.get("book_views").map(String::as_str), Some("book_views"));
+        assert!(!m.contains_key("where"));
+    }
+
+    #[test]
+    fn resolve_fills_in_the_real_table() {
+        let mut root = PlanNode::new("ref");
+        root.relation = Some("b".into());
+        root.index = Some("idx_books_active_feed".into());
+        root.resolve_aliases("SELECT b.id FROM books b WHERE b.status = 'active'");
+        assert_eq!(root.base_table.as_deref(), Some("books"));
+        assert_eq!(
+            root.indexes_by_table(),
+            BTreeSet::from([("books".to_string(), "idx_books_active_feed".to_string())])
+        );
     }
 
     #[test]

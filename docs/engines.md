@@ -107,6 +107,21 @@ marks queries it cannot evaluate rather than passing them. That catches the
 most common production failure by a wide margin: a query with no usable index
 against a table that has grown large.
 
+### MariaDB before 11.0 writes binary histograms
+
+`histogram_type` defaults to `DOUBLE_PREC_HB` on MariaDB 10.x and to `JSON_HB`
+from 11.0. The first is packed binary, and phantomrows carries it byte for
+byte rather than as text. Nothing is required of you, but if you want the
+statistics file to be readable, set `histogram_type = JSON_HB` before running
+`ANALYZE`.
+
+Engine-independent statistics are also **not collected by default**. `ANALYZE
+TABLE ... PERSISTENT FOR ALL` is what fills `mysql.table_stats` and
+`mysql.column_stats`; without it `use_stat_tables` has nothing to use, and a
+predicate on a non-indexed column falls back to the same hardcoded guess on
+both sides, which looks like agreement and is not. `phantomrows export` tells
+you how many histograms it found.
+
 ### Histograms are not optional
 
 Without a histogram, a predicate on a non-indexed column falls back to a
