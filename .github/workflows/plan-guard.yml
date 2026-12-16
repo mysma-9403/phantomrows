@@ -51,10 +51,14 @@ jobs:
         env:
           PHANTOMROWS_URL: ${{ steps.shadow.outputs.url }}
         run: |
+          # The runner's shell has -e, so the gate's non-zero exit has to be
+          # captured rather than allowed to abort the step before the report
+          # is written.
           set -uo pipefail
+          status=0
           ./target/release/phantomrows check \
-            --queries bench/queries/pg --baseline /tmp/baseline.json --format github
-          status=$?
+            --queries bench/queries/pg --baseline /tmp/baseline.json --format github \
+            || status=$?
           ./target/release/phantomrows check \
             --queries bench/queries/pg --baseline /tmp/baseline.json --format markdown \
             > /tmp/report.md || true

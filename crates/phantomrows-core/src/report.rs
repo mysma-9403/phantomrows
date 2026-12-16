@@ -141,10 +141,17 @@ impl Report {
             "{} queries checked against a zero-row shadow database. {}.\n",
             self.queries_checked, self.capability_summary
         );
-        if !self.findings.is_empty() {
+        let changed: Vec<&Finding> = self
+            .findings
+            .iter()
+            .filter(|f| f.severity != Severity::Info)
+            .collect();
+        let unchanged = self.findings.len() - changed.len();
+
+        if !changed.is_empty() {
             let _ = writeln!(out, "| | query | rule | what changed |");
             let _ = writeln!(out, "|:--:|---|---|---|");
-            for f in &self.findings {
+            for f in &changed {
                 let icon = match f.severity {
                     Severity::Error => "🔴",
                     Severity::Warning => "🟡",
@@ -178,6 +185,21 @@ impl Report {
                     }
                 }
             }
+        }
+        if unchanged > 0 {
+            let _ = writeln!(
+                out,
+                "<details><summary>{unchanged} note(s) about queries this pull request did not \
+                 change</summary>\n"
+            );
+            for f in self
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Info)
+            {
+                let _ = writeln!(out, "- `{}` {}: {}", f.query, f.rule, f.message);
+            }
+            let _ = writeln!(out, "\n</details>\n");
         }
         if !self.capability_notes.is_empty() {
             let _ = writeln!(
@@ -309,6 +331,24 @@ mod tests {
         assert!(md.contains("```diff"));
         assert!(md.contains("- Aggregate") || md.contains("  Aggregate"));
         assert!(md.contains("+   Seq Scan rel=orders"));
+    }
+
+    #[test]
+    fn unchanged_notes_are_folded_away_so_the_table_stays_readable() {
+        let mut info = finding(Severity::Info, RuleId::FullScanLarge);
+        info.query = "q09-group-by".into();
+        info.message = "reads all 500 000 rows of orders, as the baseline already did".into();
+        info.base_shape = None;
+        info.head_shape = None;
+        let md = report(vec![finding(Severity::Error, RuleId::IndexLost), info])
+            .render(Format::Markdown);
+        assert_eq!(md.matches("| 🔴 |").count(), 1);
+        assert!(
+            !md.contains("| ℹ️ |"),
+            "info findings do not belong in the table"
+        );
+        assert!(md.contains("1 note(s) about queries this pull request did not change"));
+        assert!(md.contains("`q09-group-by`"), "but they are still reported");
     }
 
     #[test]

@@ -99,8 +99,10 @@ runs:
 
         report="${RUNNER_TEMP}/phantomrows-report.md"
         # Annotations for the Checks UI, then the same findings as Markdown.
-        phantomrows "${args[@]}" --format github
-        status=$?
+        # The runner's shell has -e, so the gate's non-zero exit is captured
+        # instead of aborting the step before the report exists.
+        status=0
+        phantomrows "${args[@]}" --format github || status=$?
         phantomrows "${args[@]}" --format markdown > "$report" || true
         phantomrows "${args[@]}" --format json > "${RUNNER_TEMP}/phantomrows-report.json" || true
         errors=$(python3 -c "import json;print(sum(1 for f in json.load(open('${RUNNER_TEMP}/phantomrows-report.json'))['findings'] if f['severity']=='error'))" 2>/dev/null || echo 0)
