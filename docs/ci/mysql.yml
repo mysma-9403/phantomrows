@@ -24,7 +24,7 @@ jobs:
     env:
       SHADOW_URL: mysql://root:root@127.0.0.1:3306/shop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Keep the shadow from recalculating the statistics away
         run: |

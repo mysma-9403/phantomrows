@@ -25,7 +25,7 @@ jobs:
     env:
       SHADOW_URL: postgres://postgres:postgres@localhost:5432/shop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Apply the schema this pull request would deploy
         run: psql "$SHADOW_URL" -v ON_ERROR_STOP=1 -f db/schema.sql

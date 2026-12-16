@@ -39,7 +39,15 @@ Against a 5 000 000-row production database and a shadow holding **0 rows**:
 The second row is the point. Restoring statistics is *not enough on its own*,
 and a shadow without the hook produces plausible plans that match production
 on nothing at all. Every number, the method, and the pass criteria written
-before the first run are in [`bench/RESULTS.md`](bench/RESULTS.md).
+before the first run are in [`bench/RESULTS.md`](bench/RESULTS.md), and CI
+re-measures all three engines against real servers on every commit.
+
+**See it block a merge:**
+[pull request #7](https://github.com/mysma-9403/phantomrows/pull/7) is left
+open on purpose. It makes a status filter case-insensitive, which reads
+correctly, passes on a small database, and on production turns an index seek
+into a read of every row. The comment on it is posted by this repository's own
+`Plan guard` workflow, which runs phantomrows against phantomrows.
 
 ## What it reproduces, and what it does not
 
