@@ -2,7 +2,10 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    # Only full versions. The bare major alias (v0) is moved *by* this
+    # workflow, so matching it would make every release trigger a second,
+    # pointless run and publish a release named after the alias.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
     inputs:
       tag:
